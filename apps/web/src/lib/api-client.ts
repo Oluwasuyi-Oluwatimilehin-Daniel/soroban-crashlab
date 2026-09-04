@@ -1,5 +1,4 @@
 import {
-  FuzzingRun,
   CrashEvent,
   SignatureFrequency,
   CrashTrendPoint,
@@ -7,8 +6,13 @@ import {
   CampaignConfig,
 } from '../app/types';
 import { dedupedFetchJson, HttpError } from './request-dedup';
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
+import { API_BASE } from './api-base';
+import type {
+  RunsListResponse,
+  RunDetailResponse,
+  WebhookHistoryResponse,
+  WebhookDeliveryItem,
+} from './schemas/runs';
 
 export class ApiError extends Error {
   status: number;
@@ -93,10 +97,25 @@ export const api = {
     // GETs are deduped: several routes (dashboard, runs list, trends, triage,
     // analytics) independently fetch /api/runs on mount, so concurrent calls
     // share one in-flight request instead of issuing duplicate network calls.
-    list: (signal?: AbortSignal) =>
-      dedupedFetchJson<{ runs: FuzzingRun[]; total: number }>(apiUrl('/runs'), signal),
+    list: (
+      optionsOrSignal?: FetchRunsOptions | AbortSignal,
+      signal?: AbortSignal,
+    ) => {
+      const opts: FetchRunsOptions =
+        optionsOrSignal instanceof AbortSignal ? {} : (optionsOrSignal ?? {});
+      const resolvedSignal =
+        optionsOrSignal instanceof AbortSignal ? optionsOrSignal : signal;
+      const qs = new URLSearchParams();
+      if (opts.cursor) qs.set('cursor', opts.cursor);
+      if (opts.limit != null) qs.set('limit', String(opts.limit));
+      const path = qs.toString() ? `/runs?${qs.toString()}` : '/runs';
+      return dedupedFetchJson<RunsListResponse>(
+        apiUrl(path),
+        resolvedSignal,
+      );
+    },
     get: (id: string, signal?: AbortSignal) =>
-      dedupedFetchJson<FuzzingRun>(apiUrl(`/runs/${encodeURIComponent(id)}`), signal),
+      dedupedFetchJson<RunDetailResponse>(apiUrl(`/runs/${encodeURIComponent(id)}`), signal),
     issues: {
       list: (runId: string, signal?: AbortSignal) =>
         apiFetch<{ runId: string; issues: RunIssueLink[] }>(
@@ -197,7 +216,9 @@ export const api = {
   },
   webhooks: {
     list: (signal?: AbortSignal) =>
-      apiFetch<{ webhooks: unknown[] }>('/webhooks', { signal }),
+      apiFetch<{ webhooks: WebhookDeliveryItem[] }>('/webhooks', { signal }),
+    history: (signal?: AbortSignal) =>
+      apiFetch<WebhookHistoryResponse>('/webhooks/history', { signal }),
   },
   integrations: {
     list: (signal?: AbortSignal) =>
@@ -205,8 +226,29 @@ export const api = {
   },
 };
 
-export async function fetchRuns(signal?: AbortSignal): Promise<{ runs: FuzzingRun[]; total: number }> {
-  return api.runs.list(signal);
+export interface FetchRunsOptions {
+  /** Opaque keyset cursor from a previous response's `nextCursor` field. */
+  cursor?: string | null;
+  /** Maximum number of runs to return (default: server-side default). */
+  limit?: number;
+}
+
+/**
+ * Fetches paginated runs from the API.
+ *
+ * Supports two calling conventions for backward compatibility:
+ *   - `fetchRuns(signal?)` – original signature; no pagination options.
+ *   - `fetchRuns(options, signal?)` – new keyset-pagination signature.
+ */
+export async function fetchRuns(
+  optionsOrSignal?: FetchRunsOptions | AbortSignal | null,
+  signal?: AbortSignal,
+): Promise<RunsListResponse> {
+  const opts: FetchRunsOptions =
+    optionsOrSignal instanceof AbortSignal ? {} : (optionsOrSignal ?? {});
+  const resolvedSignal =
+    optionsOrSignal instanceof AbortSignal ? optionsOrSignal : signal;
+  return api.runs.list(opts, resolvedSignal);
 }
 
 /**
@@ -236,7 +278,7 @@ function statusOf(err: unknown): number | undefined {
   return undefined;
 }
 
-export async function fetchRun(id: string, signal?: AbortSignal): Promise<FuzzingRun | null> {
+export async function fetchRun(id: string, signal?: AbortSignal): Promise<RunDetailResponse | null> {
   try {
     return await api.runs.get(id, signal);
   } catch (err) {
